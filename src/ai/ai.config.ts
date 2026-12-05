@@ -3,7 +3,7 @@ import type { AiModuleOptions } from '@nestjs/ai';
 import type { ConfigService } from '@nestjs/config';
 
 /** Modelo con visión, barato y con salida estructurada. Se cambia con OPENROUTER_MODEL. */
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-3.5-flash-lite';
 
 /**
  * Modelos de lenguaje por OpenRouter, que sirve la API de OpenAI. Sin

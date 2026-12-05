@@ -29,6 +29,7 @@ import {
   DEFAULT_PLAN,
   PLAN_FEATURE_LIMITS,
   TRIAL_DAYS,
+  effectivePlan,
   planDefinition,
   planIncludes,
   planStatus,
@@ -58,6 +59,12 @@ export type BusinessWithRole = Pick<
   ReturnType<typeof planStatus> & {
     /** Rol del usuario actual en el negocio. */
     role: BusinessRole;
+    /** Lo que permite su plan vigente en el catálogo, y cuánto usa. */
+    limits: {
+      maxProducts: number | null;
+      maxImagesPerItem: number;
+      products: number;
+    };
   };
 
 const trialEnd = (from = new Date()) =>
@@ -217,21 +224,41 @@ export class BusinessesService {
       relations: { business: true },
       order: { business: { name: 'ASC' } },
     });
-    return memberships.map(({ business, role }) => ({
-      id: business.id,
-      name: business.name,
-      slug: business.slug,
-      features: business.features,
-      plan: business.plan,
-      freeBasic: business.freeBasic,
-      businessType: business.businessType,
-      createdAt: business.createdAt,
-      updatedAt: business.updatedAt,
-      trialEndsAt: business.trialEndsAt,
-      paidUntil: business.paidUntil,
-      ...planStatus(business),
-      role,
-    }));
+    const counts = new Map<string, number>(
+      memberships.length
+        ? (
+            await this.dataSource.query<{ id: string; n: string }[]>(
+              `SELECT business_id AS id, count(*) AS n FROM catalog_items
+               WHERE business_id = ANY($1::uuid[]) AND deleted_at IS NULL
+               GROUP BY business_id`,
+              [memberships.map((m) => m.businessId)],
+            )
+          ).map((r) => [r.id, Number(r.n)])
+        : [],
+    );
+    return memberships.map(({ business, role }) => {
+      const plan = planDefinition(effectivePlan(business));
+      return {
+        id: business.id,
+        name: business.name,
+        slug: business.slug,
+        features: business.features,
+        plan: business.plan,
+        freeBasic: business.freeBasic,
+        businessType: business.businessType,
+        createdAt: business.createdAt,
+        updatedAt: business.updatedAt,
+        trialEndsAt: business.trialEndsAt,
+        paidUntil: business.paidUntil,
+        ...planStatus(business),
+        role,
+        limits: {
+          maxProducts: plan.maxProducts,
+          maxImagesPerItem: plan.maxImagesPerItem,
+          products: counts.get(business.id) ?? 0,
+        },
+      };
+    });
   }
 
   /**

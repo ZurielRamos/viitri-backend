@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { PlatformRoles } from '../auth/decorators/platform-roles.decorator.js';
@@ -36,7 +37,11 @@ export class SettingsController {
 
   @HttpCode(200)
   @Post(':group/test')
-  test(@Param('group') group: string) {
-    return this.settings.test(group);
+  /** `environment`: en Pagos, `sandbox` o `production` (por defecto, el que está en uso). */
+  test(
+    @Param('group') group: string,
+    @Query('environment') environment?: string,
+  ) {
+    return this.settings.test(group, environment);
   }
 }

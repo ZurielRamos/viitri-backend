@@ -175,6 +175,11 @@ export class MenuImportService {
   ): Promise<{ categories: number; items: number; skipped: number }> {
     const existing = await this.categories.find({ where: { businessId } });
     const byName = new Map(existing.map((c) => [key(c.name), c]));
+    // Antes de crear nada: que todo quepa en el plan (sin contar los repetidos).
+    await this.items.assertRoomFor(
+      businessId,
+      await this.countNew(businessId, dto, byName),
+    );
     let sortOrder = existing.reduce((max, c) => Math.max(max, c.sortOrder), 0);
     let createdCategories = 0;
     let createdItems = 0;
@@ -225,6 +230,40 @@ export class MenuImportService {
       }
     }
     return { categories: createdCategories, items: createdItems, skipped };
+  }
+
+  /** Productos que la importación crearía: no cuenta los que ya están en su categoría. */
+  private async countNew(
+    businessId: string,
+    dto: ImportMenuDto,
+    byName: Map<string, { id: string }>,
+  ): Promise<number> {
+    let count = 0;
+    const seen = new Map<string, Set<string>>();
+    for (const category of dto.categories) {
+      const name = key(category.name);
+      let taken = seen.get(name);
+      if (!taken) {
+        const target = byName.get(name);
+        taken = new Set(
+          target
+            ? (
+                await this.itemRows.find({
+                  where: { businessId, categoryId: target.id },
+                  select: { name: true },
+                })
+              ).map((i) => key(i.name))
+            : [],
+        );
+        seen.set(name, taken);
+      }
+      for (const item of category.items) {
+        if (taken.has(key(item.name))) continue;
+        taken.add(key(item.name));
+        count++;
+      }
+    }
+    return count;
   }
 
   private async countRead(businessId: string) {

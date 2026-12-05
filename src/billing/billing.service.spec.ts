@@ -57,6 +57,7 @@ describe('BillingService', () => {
   let ttlKeys: Set<string>;
   let whatsapp: { send: ReturnType<typeof vi.fn> };
   let push: { toOwner: ReturnType<typeof vi.fn> };
+  let env: Record<string, string>;
   /** Títulos de los push al dueño, en orden. */
   const pushTitles = () =>
     push.toOwner.mock.calls.map((call) => (call[1] as { title: string }).title);
@@ -95,14 +96,15 @@ describe('BillingService', () => {
     const dataSource = {
       transaction: (fn: (m: typeof manager) => unknown) => fn(manager),
     };
+    env = {
+      WOMPI_PUBLIC_KEY: 'pub_test_x',
+      WOMPI_PRIVATE_KEY: 'prv_test_x',
+      WOMPI_INTEGRITY_SECRET: 'test_integrity_y',
+      WOMPI_EVENTS_SECRET: EVENTS_SECRET,
+      APP_URL: 'https://viitri.com',
+    };
     const config = {
-      get: (key: string, fallback?: string) =>
-        ({
-          WOMPI_PUBLIC_KEY: 'pub_test_x',
-          WOMPI_INTEGRITY_SECRET: 'test_integrity_y',
-          WOMPI_EVENTS_SECRET: EVENTS_SECRET,
-          APP_URL: 'https://viitri.com',
-        })[key] ?? fallback,
+      get: (key: string, fallback?: string) => env[key] ?? fallback,
     };
     mail = {
       sendPaymentReceipt: vi.fn(() => Promise.resolve()),
@@ -119,6 +121,7 @@ describe('BillingService', () => {
         return Promise.resolve(true);
       }),
       delete: vi.fn(),
+      set: vi.fn(() => Promise.resolve()),
     };
     const businesses = {
       find: vi.fn(() => Promise.resolve([business])),
@@ -138,7 +141,9 @@ describe('BillingService', () => {
       whatsapp as unknown as WhatsappNotificationsService,
       push as unknown as PushService,
       ttl as unknown as TtlStore,
-      {} as Repository<PlanPayment>,
+      {
+        findOne: vi.fn(() => Promise.resolve(payment)),
+      } as unknown as Repository<PlanPayment>,
       businesses as unknown as Repository<Business>,
       members as unknown as Repository<BusinessMember>,
     );
@@ -211,6 +216,73 @@ describe('BillingService', () => {
     await service.handleEvent(signed({ ...approvedTx, amount_in_cents: 100 }));
     expect(payment.status).toBe('error');
     expect(business.paidUntil).toBeNull();
+  });
+
+  it('en Producción, un pago de Sandbox no activa el plan (y no se reintenta)', async () => {
+    env = {
+      APP_URL: 'https://viitri.com',
+      WOMPI_MODE: 'production',
+      WOMPI_PRODUCTION_PUBLIC_KEY: 'pub_prod_a',
+      WOMPI_PRODUCTION_PRIVATE_KEY: 'prv_prod_a',
+      WOMPI_PRODUCTION_INTEGRITY_SECRET: 'prod_integrity_b',
+      WOMPI_PRODUCTION_EVENTS_SECRET: 'prod_events_c',
+      WOMPI_SANDBOX_PUBLIC_KEY: 'pub_test_a',
+      WOMPI_SANDBOX_PRIVATE_KEY: 'prv_test_a',
+      WOMPI_SANDBOX_INTEGRITY_SECRET: 'test_integrity_b',
+      WOMPI_SANDBOX_EVENTS_SECRET: EVENTS_SECRET,
+    };
+    // Firmado con el secreto de Sandbox: auténtico, pero de otro ambiente.
+    await expect(
+      service.handleEvent(signed(approvedTx, 'test')),
+    ).resolves.toBeUndefined();
+    expect(payment.status).toBe('pending');
+    expect(business.paidUntil).toBeNull();
+    // Un evento de Producción firmado con otro secreto: rechazado.
+    await expect(
+      service.handleEvent(signed(approvedTx, 'prod')),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('al volver del checkout, consulta la transacción con la llave privada y aplica el pago', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ data: approvedTx }), { status: 200 }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const result = await service.latest('b1', 'VT-1', 'tx1');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://sandbox.wompi.co/v1/transactions/tx1',
+        expect.objectContaining({
+          headers: { Authorization: 'Bearer prv_test_x' },
+        }),
+      );
+      expect(result?.status).toBe('approved');
+      expect(business.paidUntil).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('no aplica una transacción de otro pago aunque el navegador mande su id', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({ data: { ...approvedTx, reference: 'OTRO' } }),
+            { status: 200 },
+          ),
+        ),
+      ),
+    );
+    try {
+      await service.latest('b1', 'VT-1', 'tx-ajena');
+      expect(payment.status).toBe('pending');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('avisa 7, 3 y 1 días antes, el día, el último de gracia y al pasar a Básico, una sola vez cada uno', async () => {

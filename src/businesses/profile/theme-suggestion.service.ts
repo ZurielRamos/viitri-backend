@@ -149,7 +149,7 @@ export class ThemeSuggestionService {
           role: 'user',
           content: [
             { type: 'text', text: facts.join('\n') },
-            { type: 'image', image, mediaType: 'image/png' },
+            { type: 'file', data: image, mediaType: 'image/png' },
           ],
         },
       ],

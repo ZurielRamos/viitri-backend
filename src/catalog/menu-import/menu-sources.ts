@@ -13,7 +13,7 @@ export interface UploadedMenuFile {
 
 /** Lo que el modelo recibe: fotos, PDF (los lee él mismo) o texto ya extraído. */
 export type MenuPart =
-  | { type: 'image'; image: Buffer; mediaType: 'image/jpeg' }
+  | { type: 'file'; data: Buffer; mediaType: 'image/jpeg'; filename: string }
   | {
       type: 'file';
       data: Buffer;
@@ -87,7 +87,13 @@ export async function toMenuParts(
           })
           .jpeg({ quality: 82 })
           .toBuffer();
-        parts.push({ type: 'image', image, mediaType: 'image/jpeg' });
+        // Parte `file` con su tipo: la de tipo `image` está obsoleta en el AI SDK.
+        parts.push({
+          type: 'file',
+          data: image,
+          mediaType: 'image/jpeg',
+          filename: file.originalname.replace(/\.[^.]+$/, '') + '.jpg',
+        });
       } else if (file.mimetype === 'application/pdf' || ext === 'pdf') {
         // El modelo lee el PDF directamente, también si es escaneado.
         parts.push({

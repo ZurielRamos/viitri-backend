@@ -114,8 +114,8 @@ describe('cargar el menú: lectura de archivos', () => {
       file('carta.png', 'image/png', photo),
       file('carta.pdf', 'application/pdf', Buffer.from('%PDF-1.4')),
     ]);
-    expect(parts[0]).toMatchObject({ type: 'image', mediaType: 'image/jpeg' });
-    const meta = await sharp((parts[0] as { image: Buffer }).image).metadata();
+    expect(parts[0]).toMatchObject({ type: 'file', mediaType: 'image/jpeg' });
+    const meta = await sharp((parts[0] as { data: Buffer }).data).metadata();
     expect(Math.max(meta.width ?? 0, meta.height ?? 0)).toBeLessThanOrEqual(
       2048,
     );

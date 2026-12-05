@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,6 +10,21 @@ import { SmtpTransport } from '@nestjs/mail';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { validateEnv } from '../config/env.validation.js';
+import {
+  activeWompiMode,
+  lastEventKey,
+  WOMPI_API,
+  WOMPI_MODE_LABEL,
+  WOMPI_MODES,
+  WOMPI_PARTS,
+  WOMPI_PREFIX,
+  wompiCredentials,
+  wompiKey,
+  wompiValue,
+  type LastWompiEvent,
+  type WompiMode,
+} from '../billing/wompi-credentials.js';
+import { TTL_STORE, type TtlStore } from '../common/ttl-store/ttl-store.js';
 import { vapidKeysMatch } from '../push/push.service.js';
 import { User } from '../users/entities/user.entity.js';
 import { PlatformSetting } from './platform-setting.entity.js';
@@ -50,6 +66,7 @@ export class SettingsService {
     @InjectRepository(PlatformSetting)
     private readonly settings: Repository<PlatformSetting>,
     @InjectRepository(User) private readonly users: Repository<User>,
+    @Inject(TTL_STORE) private readonly ttl: TtlStore,
   ) {
     this.key = settingsKey({
       SETTINGS_ENCRYPTION_KEY: config.get<string>('SETTINGS_ENCRYPTION_KEY'),
@@ -68,6 +85,71 @@ export class SettingsService {
     return this.config.get<string>(key) ?? '';
   }
 
+  private readonly get = (key: string) => this.value(key) || undefined;
+
+  /** Lo que rige para el campo: en Pagos incluye las llaves antiguas sin ambiente. */
+  private effective(field: SettingField): string {
+    if (field.key === 'WOMPI_MODE') return activeWompiMode(this.get);
+    if (field.environment) {
+      const part = WOMPI_PARTS.find(
+        (p) => wompiKey(field.environment!, p) === field.key,
+      )!;
+      return wompiValue(this.get, field.environment, part);
+    }
+    return this.value(field.key);
+  }
+
+  /** Estado de Pagos: el del ambiente en uso, y la URL de eventos con el último aviso de cada ambiente. */
+  private async paymentsStatus() {
+    const mode = activeWompiMode(this.get);
+    const environments = Object.fromEntries(
+      WOMPI_MODES.map((m) => {
+        const set = WOMPI_PARTS.filter((p) =>
+          wompiValue(this.get, m, p),
+        ).length;
+        return [
+          m,
+          set === WOMPI_PARTS.length
+            ? ('ready' as const)
+            : set > 0
+              ? ('partial' as const)
+              : ('off' as const),
+        ];
+      }),
+    ) as Record<WompiMode, 'ready' | 'partial' | 'off'>;
+    const apiUrl = (
+      this.value('API_PUBLIC_URL') || 'http://localhost:3000'
+    ).replace(/\/+$/, '');
+    const host = new URL(apiUrl).hostname;
+    const lastEvents = Object.fromEntries(
+      await Promise.all(
+        WOMPI_MODES.map(async (m) => [
+          m,
+          await this.ttl
+            .mutate<LastWompiEvent, LastWompiEvent | null>(
+              lastEventKey(m),
+              (c) => ({ result: c }),
+            )
+            .catch(() => null),
+        ]),
+      ),
+    ) as Record<WompiMode, LastWompiEvent | null>;
+    return {
+      mode,
+      environments,
+      status: environments[mode],
+      webhook: {
+        url: `${apiUrl}/webhooks/wompi`,
+        /** Wompi no llega a localhost ni a una IP privada. */
+        public:
+          !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
+            host,
+          ) && !host.endsWith('.localhost'),
+        lastEvents,
+      },
+    };
+  }
+
   async list() {
     const rows = await this.settings.find();
     const byKey = new Map(rows.map((r) => [r.key, r]));
@@ -78,43 +160,45 @@ export class SettingsService {
     });
     const editorName = new Map(editors.map((u) => [u.id, u.name]));
 
-    const groups = SETTING_GROUPS.map((group) => {
-      const fields = group.fields.map((field) => {
-        const row = byKey.get(field.key);
-        const value = this.value(field.key);
-        const source: SettingSource = row
-          ? 'panel'
-          : ENV_DEFAULTS.get(field.key)
-            ? 'env'
-            : null;
+    const groups = await Promise.all(
+      SETTING_GROUPS.map(async (group) => {
+        const fields = group.fields.map((field) => {
+          const row = byKey.get(field.key);
+          const value = this.effective(field);
+          const source: SettingSource = row ? 'panel' : value ? 'env' : null;
+          return {
+            ...field,
+            isSet: value !== '',
+            value: field.secret ? null : value,
+            preview: field.secret && value ? mask(value) : null,
+            source,
+            updatedAt: row?.updatedAt ?? null,
+            updatedBy: row?.updatedBy
+              ? (editorName.get(row.updatedBy) ?? null)
+              : null,
+          };
+        });
+        const setRequired = group.required.filter((k) => this.value(k)).length;
+        const payments =
+          group.id === 'payments' ? await this.paymentsStatus() : null;
         return {
-          ...field,
-          isSet: value !== '',
-          value: field.secret ? null : value,
-          preview: field.secret && value ? mask(value) : null,
-          source,
-          updatedAt: row?.updatedAt ?? null,
-          updatedBy: row?.updatedBy
-            ? (editorName.get(row.updatedBy) ?? null)
-            : null,
+          id: group.id,
+          name: group.name,
+          description: group.description,
+          docsUrl: group.docsUrl ?? null,
+          testable: Boolean(group.testable),
+          payments,
+          status: payments
+            ? payments.status
+            : setRequired === group.required.length
+              ? ('ready' as const)
+              : setRequired > 0
+                ? ('partial' as const)
+                : ('off' as const),
+          fields,
         };
-      });
-      const setRequired = group.required.filter((k) => this.value(k)).length;
-      return {
-        id: group.id,
-        name: group.name,
-        description: group.description,
-        docsUrl: group.docsUrl ?? null,
-        testable: Boolean(group.testable),
-        status:
-          setRequired === group.required.length
-            ? ('ready' as const)
-            : setRequired > 0
-              ? ('partial' as const)
-              : ('off' as const),
-        fields,
-      };
-    });
+      }),
+    );
     return { groups, restartPending: this.restartPending() };
   }
 
@@ -145,6 +229,7 @@ export class SettingsService {
     );
     for (const [k, v] of changes) next.set(k, v ?? ENV_DEFAULTS.get(k) ?? '');
     this.checkGroup(group, next);
+    if (group.id === 'ai') await this.checkModels(changes);
     try {
       validateEnv({ ...process.env, ...Object.fromEntries(next) });
     } catch (error) {
@@ -252,13 +337,83 @@ export class SettingsService {
       }
     }
     if (group.id === 'payments') {
-      const keys = group.required.map(get).filter(Boolean);
-      const sandbox = keys.map((k) => /^(pub_test_|test_)/.test(k));
-      if (sandbox.some(Boolean) && !sandbox.every(Boolean)) {
-        throw new BadRequestException(
-          'Mezclaste llaves de Sandbox y de producción. Usa las tres del mismo ambiente.',
+      // Lo que regiría: lo nuevo, y si no, lo vigente (con las llaves antiguas).
+      const after = (key: string) =>
+        next.has(key) ? next.get(key) || undefined : this.get(key);
+      const errors: string[] = [];
+      for (const mode of WOMPI_MODES) {
+        for (const part of WOMPI_PARTS) {
+          const value = wompiValue(after, mode, part);
+          const prefix = WOMPI_PREFIX[mode][part];
+          if (value && !value.startsWith(prefix)) {
+            const field = group.fields.find(
+              (f) => f.key === wompiKey(mode, part),
+            )!;
+            errors.push(
+              `${WOMPI_MODE_LABEL[mode]} · ${field.label}: debe empezar por ${prefix}.`,
+            );
+          }
+        }
+      }
+      // Solo se exige el juego completo al elegir un ambiente, o si el cambio
+      // dañaría el que está en uso. Así las llaves se pueden ir guardando de a una.
+      const mode = activeWompiMode(after);
+      const switching = mode !== activeWompiMode(this.get);
+      const wasReady = Boolean(wompiCredentials(this.get, mode));
+      if ((switching || wasReady) && !wompiCredentials(after, mode)) {
+        errors.push(
+          switching
+            ? `Para usar ${WOMPI_MODE_LABEL[mode]} faltan llaves: completa las cuatro de ese ambiente.`
+            : `${WOMPI_MODE_LABEL[mode]} está en uso: no puedes dejarlo sin una de sus cuatro credenciales.`,
         );
       }
+      if (errors.length) throw new BadRequestException(errors);
+    }
+  }
+
+  /**
+   * IDs de modelo de OpenRouter, o `null` si no se pudo consultar (no bloquea
+   * guardar). Los que generan imágenes (logos) solo salen con
+   * `output_modalities=image`, por eso se piden las dos listas.
+   */
+  private async openRouterModels(): Promise<Set<string> | null> {
+    try {
+      const lists = await Promise.all(
+        ['', '?output_modalities=image'].map(async (query) => {
+          const res = await fetch(
+            `https://openrouter.ai/api/v1/models${query}`,
+            {
+              signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+            },
+          );
+          if (!res.ok) throw new Error(String(res.status));
+          const { data } = (await res.json()) as { data?: { id: string }[] };
+          if (!data) throw new Error('sin datos');
+          return data.map((m) => m.id);
+        }),
+      );
+      return new Set(lists.flat());
+    } catch {
+      return null;
+    }
+  }
+
+  /** Un modelo que OpenRouter no conoce rompe la lectura de cartas y los logos: no se guarda. */
+  private async checkModels(changes: Map<string, string | null>) {
+    const models = ['OPENROUTER_MODEL', 'LOGO_MODEL']
+      .map((k) => [k, changes.get(k)] as const)
+      .filter((e): e is readonly [string, string] => Boolean(e[1]));
+    if (!models.length) return;
+    const known = await this.openRouterModels();
+    if (!known) return;
+    const unknown = models.filter(([, id]) => !known.has(id));
+    if (unknown.length) {
+      throw new BadRequestException(
+        unknown.map(
+          ([, id]) =>
+            `OpenRouter no tiene el modelo "${id}". Revisa el nombre en openrouter.ai/models.`,
+        ),
+      );
     }
   }
 
@@ -269,7 +424,7 @@ export class SettingsService {
   }
 
   /** Prueba la conexión con los valores vigentes. */
-  async test(groupId: string): Promise<TestResult> {
+  async test(groupId: string, environment?: string): Promise<TestResult> {
     this.groupOrFail(groupId);
     try {
       switch (groupId) {
@@ -278,7 +433,11 @@ export class SettingsService {
         case 'ai':
           return await this.testOpenRouter();
         case 'payments':
-          return await this.testWompi();
+          return await this.testWompi(
+            environment === 'sandbox' || environment === 'production'
+              ? environment
+              : activeWompiMode(this.get),
+          );
         default:
           throw new BadRequestException('Este servicio no tiene prueba.');
       }
@@ -330,41 +489,76 @@ export class SettingsService {
       typeof data?.limit_remaining === 'number'
         ? ` Saldo del límite: ${data.limit_remaining.toFixed(2)} USD.`
         : '';
+    const known = await this.openRouterModels();
+    const unknown = known
+      ? ['OPENROUTER_MODEL', 'LOGO_MODEL']
+          .map((k) => this.value(k))
+          .filter((id) => id && !known.has(id))
+      : [];
+    if (unknown.length) {
+      return {
+        ok: false,
+        message: `La API key funciona, pero OpenRouter no tiene el modelo ${unknown.map((m) => `"${m}"`).join(' ni ')}. Corrígelo aquí y reinicia la API.`,
+      };
+    }
     return {
       ok: true,
       message: `La API key funciona (${data?.label ?? 'sin nombre'}).${remaining}`,
     };
   }
 
-  private async testWompi(): Promise<TestResult> {
-    const publicKey = this.value('WOMPI_PUBLIC_KEY');
-    if (!publicKey) return { ok: false, message: 'Falta la llave pública.' };
-    const sandbox = publicKey.startsWith('pub_test_');
-    const base = sandbox
-      ? 'https://sandbox.wompi.co'
-      : 'https://production.wompi.co';
-    const res = await fetch(
-      `${base}/v1/merchants/${encodeURIComponent(publicKey)}`,
+  /** La llave pública identifica el comercio; la privada se comprueba con una consulta autenticada. */
+  private async testWompi(mode: WompiMode): Promise<TestResult> {
+    const label = WOMPI_MODE_LABEL[mode];
+    const publicKey = wompiValue(this.get, mode, 'PUBLIC_KEY');
+    const privateKey = wompiValue(this.get, mode, 'PRIVATE_KEY');
+    if (!publicKey)
+      return { ok: false, message: `${label}: falta la llave pública.` };
+    const base = WOMPI_API[mode];
+    const merchant = await fetch(
+      `${base}/merchants/${encodeURIComponent(publicKey)}`,
       {
         signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
       },
     );
-    if (res.status === 404 || res.status === 401 || res.status === 422) {
-      return { ok: false, message: 'Wompi no reconoce la llave pública.' };
+    if ([401, 404, 422].includes(merchant.status)) {
+      return {
+        ok: false,
+        message: `${label}: Wompi no reconoce la llave pública.`,
+      };
     }
-    if (!res.ok)
-      return { ok: false, message: `Wompi respondió ${res.status}.` };
-    const { data } = (await res.json()) as { data?: { name?: string } };
-    const missing = ['WOMPI_INTEGRITY_SECRET', 'WOMPI_EVENTS_SECRET'].filter(
-      (k) => !this.value(k),
+    if (!merchant.ok)
+      return {
+        ok: false,
+        message: `${label}: Wompi respondió ${merchant.status}.`,
+      };
+    const { data } = (await merchant.json()) as { data?: { name?: string } };
+    const name = `${label}: comercio ${data?.name ?? 'encontrado'}.`;
+    if (!privateKey)
+      return { ok: false, message: `${name} Falta la llave privada.` };
+    // Una transacción que no existe: con la llave correcta responde 404; con otra, 401.
+    const probe = await fetch(`${base}/transactions/viitri-prueba-de-llave`, {
+      headers: { Authorization: `Bearer ${privateKey}` },
+      signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+    });
+    if (probe.status === 401 || probe.status === 403) {
+      return { ok: false, message: `${name} Wompi rechazó la llave privada.` };
+    }
+    if (probe.status >= 500)
+      return {
+        ok: false,
+        message: `${name} Wompi respondió ${probe.status} con la llave privada.`,
+      };
+    const missing = (['EVENTS_SECRET', 'INTEGRITY_SECRET'] as const).filter(
+      (p) => !wompiValue(this.get, mode, p),
     );
     return {
       ok: missing.length === 0,
       message:
-        `Comercio ${data?.name ?? 'encontrado'} en ${sandbox ? 'Sandbox' : 'producción'}.` +
+        `${name} La llave privada funciona.` +
         (missing.length
-          ? ' Faltan los secretos de integridad y eventos.'
-          : ' Los secretos solo se comprueban al recibir un pago.'),
+          ? ' Faltan los secretos de eventos o de integridad.'
+          : ' Los secretos se comprueban con el primer pago y el primer evento.'),
     };
   }
 }

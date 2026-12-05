@@ -25,7 +25,8 @@ export const PLAN_STATUS_FILTERS = Object.keys(
 export const expiresWithinSql = (days: number) =>
   `b.plan <> 'basic' AND ${until} > now() AND ${until} <= now() + interval '${days} days'`;
 
-/** Precio mensual del plan, para sumar lo que entra cada mes. */
-export const PLAN_PRICE_SQL = `CASE b.plan ${PLAN_DEFINITIONS.map(
-  (p) => `WHEN '${p.id}' THEN ${p.monthlyPrice}`,
-).join(' ')} ELSE 0 END`;
+/** Precio mensual vigente del plan, para sumar lo que entra cada mes. */
+export const planPriceSql = () =>
+  `CASE b.plan ${PLAN_DEFINITIONS.map(
+    (p) => `WHEN '${p.id}' THEN ${Math.trunc(p.monthlyPrice)}`,
+  ).join(' ')} ELSE 0 END`;

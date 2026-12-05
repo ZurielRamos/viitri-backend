@@ -3,6 +3,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 /** Llaves y secretos de Wompi (Dashboard → Desarrolladores). */
 export interface WompiConfig {
   publicKey: string;
+  /** Para consultar transacciones desde el servidor (GET /transactions/{id}). */
+  privateKey: string;
   integritySecret: string;
   eventsSecret: string;
   /** `test` (Sandbox) o `prod`; los eventos de otro ambiente se ignoran. */

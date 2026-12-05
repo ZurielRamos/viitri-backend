@@ -7,16 +7,23 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { isUUID } from 'class-validator';
 import {
   DataSource,
+  ILike,
   In,
   IsNull,
   Not,
   Repository,
   type EntityManager,
+  type FindOptionsWhere,
 } from 'typeorm';
 import { BusinessFeaturesService } from '../businesses/features/business-features.service.js';
 import { toCents } from '../common/money.js';
 import { escapeLike } from '../common/sql.js';
 import { CatalogImagesService } from './catalog-images.service.js';
+import {
+  assertImageRoom,
+  assertProductRoom,
+  currentPlan,
+} from './catalog-limits.js';
 import { ItemKind, KIND_FEATURES, enabledKinds } from './catalog.enums.js';
 import { firstFreeSlug, slugifyName } from './item-slug.js';
 import type {
@@ -75,37 +82,48 @@ export class ItemsService {
   ) {}
 
   async list(businessId: string, query: ListItemsQueryDto) {
-    const qb = this.items
-      .createQueryBuilder('i')
-      .leftJoinAndSelect('i.variants', 'v')
-      // Duración y tiempo entre citas de los servicios (nulo en los demás).
-      .leftJoinAndSelect('i.service', 's')
-      .leftJoinAndSelect('i.optionGroupLinks', 'l')
-      .leftJoinAndSelect('l.group', 'g')
-      .leftJoinAndSelect('g.options', 'o')
-      .where('i.businessId = :businessId', { businessId })
-      .orderBy('i.sortOrder', 'ASC')
-      .addOrderBy('i.name', 'ASC')
-      .addOrderBy('v.sortOrder', 'ASC')
-      .addOrderBy('l.sortOrder', 'ASC')
-      .addOrderBy('o.sortOrder', 'ASC')
-      .skip(query.skip)
-      .take(query.limit);
+    const where: FindOptionsWhere<Item> = { businessId };
     if (query.categoryId === 'none') {
-      qb.andWhere('i.categoryId IS NULL');
+      where.categoryId = IsNull();
     } else if (query.categoryId) {
       if (!isUUID(query.categoryId)) {
         throw new BadRequestException('categoryId debe ser un UUID o "none".');
       }
-      qb.andWhere('i.categoryId = :categoryId', {
-        categoryId: query.categoryId,
-      });
+      where.categoryId = query.categoryId;
     }
-    if (query.kind) qb.andWhere('i.kind = :kind', { kind: query.kind });
-    if (query.q) {
-      qb.andWhere('i.name ILIKE :term', { term: `%${escapeLike(query.q)}%` });
-    }
-    const [items, total] = await qb.getManyAndCount();
+    if (query.kind) where.kind = query.kind;
+    if (query.q) where.name = ILike(`%${escapeLike(query.q)}%`);
+    const order = { sortOrder: 'ASC', name: 'ASC', id: 'ASC' } as const;
+    // Primero la página, sin relaciones: con un JOIN, el límite cuenta filas
+    // (elemento × variantes × opciones) y no elementos, y los últimos
+    // dejaban de verse en el panel.
+    const [page, total] = await this.items.findAndCount({
+      where,
+      select: { id: true },
+      order,
+      skip: query.skip,
+      take: query.limit,
+    });
+    const items = page.length
+      ? await this.items.find({
+          where: { id: In(page.map((i) => i.id)) },
+          relationLoadStrategy: 'query',
+          relations: {
+            variants: true,
+            // Duración y tiempo entre citas de los servicios (nulo en los demás).
+            service: true,
+            optionGroupLinks: { group: { options: true } },
+          },
+          order: {
+            ...order,
+            variants: { sortOrder: 'ASC' },
+            optionGroupLinks: {
+              sortOrder: 'ASC',
+              group: { options: { sortOrder: 'ASC' } },
+            },
+          },
+        })
+      : [];
     return {
       // Como en el detalle: los grupos de opciones, en orden, sin la tabla intermedia.
       items: items.map(({ optionGroupLinks, ...item }) => ({
@@ -169,6 +187,11 @@ export class ItemsService {
 
     const id = await retryOnSlugConflict(() =>
       this.dataSource.transaction(async (manager) => {
+        await assertProductRoom(manager, businessId);
+        assertImageRoom(
+          await currentPlan(manager, businessId),
+          dto.imageUrls?.length ?? 0,
+        );
         const item = await manager.save(
           manager.create(Item, {
             businessId,
@@ -240,6 +263,13 @@ export class ItemsService {
     if (variants) assertVariants(variants);
     await this.assertReferences(businessId, dto, id);
 
+    if (dto.imageUrls) {
+      assertImageRoom(
+        await currentPlan(this.dataSource.manager, businessId),
+        dto.imageUrls.length,
+        item.imageUrls.length,
+      );
+    }
     const previousImages = item.imageUrls;
     const previousName = item.name;
     for (const key of SIMPLE_FIELDS) {
@@ -334,9 +364,27 @@ export class ItemsService {
     }));
   }
 
+  /** Revisa, sin bloquear, que quepan `adding` productos más (antes de una importación). */
+  assertRoomFor(businessId: string, adding: number): Promise<void> {
+    return assertProductRoom(
+      this.dataSource.manager,
+      businessId,
+      adding,
+      false,
+    );
+  }
+
   /** Vuelve a la tienda con su enlace, fotos y opciones de antes. */
   async restore(businessId: string, id: string): Promise<ItemView> {
-    const result = await this.items.restore({ id, businessId });
+    const result = await this.dataSource.transaction(async (manager) => {
+      const deleted = await manager.findOne(Item, {
+        where: { id, businessId, deletedAt: Not(IsNull()) },
+        withDeleted: true,
+      });
+      if (!deleted) return { affected: 0 };
+      await assertProductRoom(manager, businessId);
+      return manager.restore(Item, { id, businessId });
+    });
     if (!result.affected) throw new NotFoundException(NOT_FOUND);
     return this.findOneOrFail(businessId, id);
   }

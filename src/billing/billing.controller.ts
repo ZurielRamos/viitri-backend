@@ -32,8 +32,16 @@ export class BillingController {
   latest(
     @Param('businessId', ParseUUIDPipe) businessId: string,
     @Query('ref') reference?: string,
+    // `id` de la transacción que Wompi agrega al volver del checkout.
+    @Query('id') transactionId?: string,
   ) {
-    return this.billing.latest(businessId, reference);
+    return this.billing.latest(
+      businessId,
+      reference,
+      transactionId && /^[\w-]{1,64}$/.test(transactionId)
+        ? transactionId
+        : undefined,
+    );
   }
 
   @HttpCode(200)

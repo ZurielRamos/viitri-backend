@@ -19,6 +19,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { MAX_IMAGES_PER_ITEM } from '../../businesses/plans/plans.js';
 import { MAX_MONEY } from '../../common/money.js';
 import {
   CategoryDisplayMode,
@@ -245,7 +246,8 @@ class ItemFieldsDto {
 
   @IsOptionalNotNull()
   @IsArray()
-  @ArrayMaxSize(10)
+  // El límite de cada plan lo revisa ItemsService; este es el tope absoluto.
+  @ArrayMaxSize(MAX_IMAGES_PER_ITEM)
   @IsUrl(URL_OPTIONS, {
     each: true,
     message: 'Una de las fotos no tiene un enlace válido.',

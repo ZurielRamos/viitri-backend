@@ -41,6 +41,15 @@ import {
   type WompiConfig,
   type WompiEvent,
 } from './wompi.js';
+import {
+  activeWompiMode,
+  eventMode,
+  lastEventKey,
+  WOMPI_API,
+  wompiCredentials,
+  type LastWompiEvent,
+  type WompiMode,
+} from './wompi-credentials.js';
 
 const DAY_MS = 86_400_000;
 /** Días antes del vencimiento en que se avisa (0: el mismo día). Luego, el último día de gracia. */
@@ -102,6 +111,19 @@ export function planReminderPush(input: {
       };
 }
 
+/** Transacción de Wompi, como llega en un evento o en GET /transactions/{id}. */
+interface WompiTransaction {
+  id: string;
+  reference: string;
+  status: string;
+  amount_in_cents: number;
+  currency: string;
+  payment_method_type?: string;
+}
+
+const LAST_EVENT_TTL_SECONDS = 180 * 24 * 60 * 60;
+const RECONCILE_EVERY_SECONDS = 5;
+
 const STATUS: Record<string, PlanPaymentStatus> = {
   APPROVED: 'approved',
   DECLINED: 'declined',
@@ -153,18 +175,12 @@ export class BillingService {
     private readonly members: Repository<BusinessMember>,
   ) {}
 
+  private readonly getConfig = (key: string) =>
+    this.config.get<string>(key) || undefined;
+
+  /** Llaves del ambiente en uso (Sandbox o Producción), elegido en el panel del equipo. */
   private wompi(): WompiConfig | null {
-    const publicKey = this.config.get<string>('WOMPI_PUBLIC_KEY');
-    const integritySecret = this.config.get<string>('WOMPI_INTEGRITY_SECRET');
-    const eventsSecret = this.config.get<string>('WOMPI_EVENTS_SECRET');
-    if (!publicKey || !integritySecret || !eventsSecret) return null;
-    // Las llaves de Sandbox empiezan por pub_test_.
-    return {
-      publicKey,
-      integritySecret,
-      eventsSecret,
-      environment: publicKey.startsWith('pub_test_') ? 'test' : 'prod',
-    };
+    return wompiCredentials(this.getConfig, activeWompiMode(this.getConfig));
   }
 
   /** Estado del plan, datos de facturación guardados y los últimos pagos. */
@@ -194,11 +210,17 @@ export class BillingService {
   }
 
   /** El último pago, para la pantalla de "confirmando tu pago". */
-  async latest(businessId: string, reference?: string) {
-    const payment = await this.payments.findOne({
-      where: reference ? { businessId, reference } : { businessId },
-      order: { createdAt: 'DESC' },
-    });
+  async latest(businessId: string, reference?: string, transactionId?: string) {
+    const find = () =>
+      this.payments.findOne({
+        where: reference ? { businessId, reference } : { businessId },
+        order: { createdAt: 'DESC' },
+      });
+    let payment = await find();
+    if (payment?.status === 'pending' && transactionId) {
+      await this.reconcile(payment, transactionId);
+      payment = await find();
+    }
     return (
       payment && {
         reference: payment.reference,
@@ -264,24 +286,97 @@ export class BillingService {
   async handleEvent(event: WompiEvent, headerChecksum?: string): Promise<void> {
     const wompi = this.wompi();
     if (!wompi) throw new ServiceUnavailableException();
+    const tx = event.data?.transaction as WompiTransaction | undefined;
+    if (event.environment !== wompi.environment) {
+      // Del otro ambiente (por ejemplo, un pago de Sandbox que termina después
+      // de pasar a Producción): nunca activa un plan. Si es auténtico se
+      // responde 200 para que Wompi no lo reintente.
+      const mode = eventMode(event.environment);
+      const other = mode && wompiCredentials(this.getConfig, mode);
+      const secrets = [wompi.eventsSecret, other?.eventsSecret].filter(
+        (s): s is string => Boolean(s),
+      );
+      if (!secrets.some((s) => isAuthenticEvent(event, s, headerChecksum))) {
+        throw new UnauthorizedException('Firma inválida.');
+      }
+      if (mode) await this.recordEvent(mode, event, tx, true);
+      this.logger.warn(
+        `Evento de Wompi del ambiente ${event.environment} ignorado: el panel usa ${wompi.environment}.`,
+      );
+      return;
+    }
     if (!isAuthenticEvent(event, wompi.eventsSecret, headerChecksum)) {
       throw new UnauthorizedException('Firma inválida.');
     }
-    if (
-      event.environment !== wompi.environment ||
-      event.event !== 'transaction.updated'
-    )
+    await this.recordEvent(activeWompiMode(this.getConfig), event, tx, false);
+    if (event.event !== 'transaction.updated' || !tx) return;
+    await this.applyTransaction(tx);
+  }
+
+  /** Guarda el último evento de cada ambiente, para mostrarlo en el panel del equipo. */
+  private async recordEvent(
+    mode: WompiMode,
+    event: WompiEvent,
+    tx: WompiTransaction | undefined,
+    ignored: boolean,
+  ): Promise<void> {
+    const value: LastWompiEvent = {
+      at: new Date().toISOString(),
+      event: event.event,
+      reference: tx?.reference ?? null,
+      status: tx?.status ?? null,
+      ignored,
+    };
+    await this.ttl
+      .set(lastEventKey(mode), value, LAST_EVENT_TTL_SECONDS)
+      .catch(() => undefined);
+  }
+
+  /**
+   * Al volver del checkout, Wompi agrega `?id=` con su transacción. Si el
+   * evento aún no llega (o la URL de eventos no está configurada), se
+   * consulta la transacción con la llave privada y se aplica igual que un
+   * evento. Una consulta cada pocos segundos por pago, como mucho.
+   */
+  private async reconcile(payment: PlanPayment, transactionId: string) {
+    const wompi = this.wompi();
+    if (!wompi || payment.status !== 'pending') return;
+    const throttled = !(await this.ttl.setIfAbsent(
+      `wompi:reconcile:${payment.reference}`,
+      1,
+      RECONCILE_EVERY_SECONDS,
+    ));
+    if (throttled) return;
+    const mode = activeWompiMode(this.getConfig);
+    let tx: WompiTransaction | undefined;
+    try {
+      const res = await fetch(
+        `${WOMPI_API[mode]}/transactions/${encodeURIComponent(transactionId)}`,
+        {
+          headers: { Authorization: `Bearer ${wompi.privateKey}` },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          `Wompi respondió ${res.status} al consultar la transacción ${transactionId}.`,
+        );
+        return;
+      }
+      tx = ((await res.json()) as { data?: WompiTransaction }).data;
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo consultar la transacción ${transactionId}: ${(error as Error).message}`,
+      );
       return;
-    const tx = event.data.transaction as
-      | {
-          id: string;
-          reference: string;
-          status: string;
-          amount_in_cents: number;
-          currency: string;
-          payment_method_type?: string;
-        }
-      | undefined;
+    }
+    // Solo si la transacción es de este pago: el `id` viene del navegador.
+    if (!tx || tx.reference !== payment.reference) return;
+    await this.applyTransaction(tx);
+  }
+
+  /** Aplica el resultado de una transacción de Wompi a su pago (desde un evento o una consulta). */
+  private async applyTransaction(tx: WompiTransaction): Promise<void> {
     if (!tx?.reference) return;
     const status = STATUS[tx.status];
     if (!status) return;

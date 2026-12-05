@@ -24,6 +24,10 @@ export interface PlanDefinition {
   maxTeamProfiles: number;
   /** Días de prueba gratis al elegirlo. Básico no tiene: es el plan gratis. */
   trialDays: number;
+  /** Productos del catálogo (de todo tipo, sin contar los borrados). `null`: sin límite. */
+  maxProducts: number | null;
+  /** Fotos por producto. */
+  maxImagesPerItem: number;
   /** Lo que incluye, en frases cortas para comparar los planes. */
   highlights: string[];
 }
@@ -38,6 +42,11 @@ export const TRIAL_DAYS = 14;
 export const GRACE_DAYS = 3;
 const DAY_MS = 86_400_000;
 
+/** Fotos por producto si el equipo no lo cambia. */
+export const DEFAULT_IMAGES_PER_ITEM = 10;
+/** Tope de fotos por producto que se puede configurar (lo que acepta la API). */
+export const MAX_IMAGES_PER_ITEM = 20;
+
 export const PLAN_DEFINITIONS: PlanDefinition[] = [
   {
     id: 'basic',
@@ -46,6 +55,8 @@ export const PLAN_DEFINITIONS: PlanDefinition[] = [
     maxMembers: 1,
     maxTeamProfiles: 0,
     trialDays: 0,
+    maxProducts: null,
+    maxImagesPerItem: DEFAULT_IMAGES_PER_ITEM,
     highlights: [
       'Tu menú digital con fotos y precios',
       'Tu enlace y el código QR para compartir',
@@ -59,6 +70,8 @@ export const PLAN_DEFINITIONS: PlanDefinition[] = [
     maxMembers: 5,
     maxTeamProfiles: 4,
     trialDays: TRIAL_DAYS,
+    maxProducts: null,
+    maxImagesPerItem: DEFAULT_IMAGES_PER_ITEM,
     highlights: [
       'Tu menú digital con fotos y precios',
       'Tu enlace y el código QR para compartir',
@@ -74,6 +87,8 @@ export const PLAN_DEFINITIONS: PlanDefinition[] = [
     maxMembers: 15,
     maxTeamProfiles: 9,
     trialDays: TRIAL_DAYS,
+    maxProducts: null,
+    maxImagesPerItem: DEFAULT_IMAGES_PER_ITEM,
     highlights: [
       'Tu menú digital con fotos y precios',
       'Tu enlace y el código QR para compartir',
@@ -87,6 +102,55 @@ export const PLAN_DEFINITIONS: PlanDefinition[] = [
 ];
 
 export const DEFAULT_PLAN: Plan = 'basic';
+
+/** Lo que el equipo de viitri puede cambiar de cada plan desde su panel. */
+export interface PlanOverride {
+  plan: Plan;
+  monthlyPrice: number;
+  maxProducts: number | null;
+  maxImagesPerItem: number;
+}
+
+/** Valores del código, a los que se vuelve si se borra un ajuste. */
+const BASE_DEFINITIONS: readonly Readonly<PlanDefinition>[] =
+  PLAN_DEFINITIONS.map((p) =>
+    Object.freeze({ ...p, highlights: [...p.highlights] }),
+  );
+
+export function basePlanDefinition(plan: Plan): Readonly<PlanDefinition> {
+  return BASE_DEFINITIONS.find((p) => p.id === plan)!;
+}
+
+/** "Hasta 50 productos con 5 fotos cada uno" para comparar los planes. */
+function limitsHighlight(p: PlanDefinition): string | null {
+  if (p.maxProducts === null) return null;
+  const photos =
+    p.maxImagesPerItem === 1 ? '1 foto' : `${p.maxImagesPerItem} fotos`;
+  return `Hasta ${p.maxProducts} ${p.maxProducts === 1 ? 'producto' : 'productos'} con ${photos} cada uno`;
+}
+
+/**
+ * Aplica los ajustes del panel sobre los valores del código. Cambia
+ * PLAN_DEFINITIONS en su lugar: todo lo que usa planDefinition() (cobros,
+ * límites, la página de planes) ve los valores nuevos de inmediato.
+ * El plan Básico es el gratis: su precio siempre es 0.
+ */
+export function applyPlanOverrides(overrides: PlanOverride[]): void {
+  for (const base of BASE_DEFINITIONS) {
+    const target = PLAN_DEFINITIONS.find((p) => p.id === base.id)!;
+    const override = overrides.find((o) => o.plan === base.id);
+    Object.assign(target, {
+      monthlyPrice:
+        base.id === 'basic' ? 0 : (override?.monthlyPrice ?? base.monthlyPrice),
+      maxProducts: override ? override.maxProducts : base.maxProducts,
+      maxImagesPerItem: override?.maxImagesPerItem ?? base.maxImagesPerItem,
+    });
+    const extra = limitsHighlight(target);
+    target.highlights = extra
+      ? [...base.highlights, extra]
+      : [...base.highlights];
+  }
+}
 
 /** Cada funcionalidad exige su plan (`tier`). */
 export const PLAN_FEATURE_LIMITS = true;

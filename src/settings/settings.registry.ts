@@ -1,3 +1,10 @@
+import {
+  WOMPI_MODES,
+  WOMPI_PREFIX,
+  wompiKey,
+  type WompiMode,
+} from '../billing/wompi-credentials.js';
+
 /**
  * Credenciales de los servicios externos que se pueden cambiar desde el
  * panel del equipo. Lo guardado en el panel tiene prioridad sobre el `.env`;
@@ -20,6 +27,8 @@ export interface SettingField {
   secret?: boolean;
   /** Se lee al arrancar la API: el cambio rige después de reiniciarla. */
   restart?: boolean;
+  /** Llave de un ambiente concreto (Pagos). */
+  environment?: WompiMode;
 }
 
 export interface SettingGroup {
@@ -188,7 +197,7 @@ export const SETTING_GROUPS: SettingGroup[] = [
       {
         key: 'OPENROUTER_MODEL',
         label: 'Modelo principal',
-        placeholder: 'google/gemini-2.5-flash',
+        placeholder: 'google/gemini-3.5-flash-lite',
         restart: true,
       },
       {
@@ -202,26 +211,53 @@ export const SETTING_GROUPS: SettingGroup[] = [
     id: 'payments',
     name: 'Pagos',
     description:
-      'Cobro de los planes con Wompi. Las llaves de Sandbox empiezan por pub_test_, test_integrity_ y test_events_.',
-    required: [
-      'WOMPI_PUBLIC_KEY',
-      'WOMPI_INTEGRITY_SECRET',
-      'WOMPI_EVENTS_SECRET',
-    ],
+      'Cobro de los planes con Wompi. Cada ambiente tiene 4 credenciales (Dashboard > Desarrolladores) y su URL de eventos. Al cambiar de ambiente, los pagos que siguen abiertos en el otro no activan planes.',
+    // El estado depende del ambiente en uso: lo calcula SettingsService.
+    required: [],
     testable: true,
     docsUrl: 'https://comercios.wompi.co/developers',
     fields: [
       {
-        key: 'WOMPI_PUBLIC_KEY',
-        label: 'Llave pública',
-        placeholder: 'pub_prod_…',
+        key: 'WOMPI_MODE',
+        label: 'Ambiente en uso',
+        type: 'select',
+        options: [
+          { value: 'sandbox', label: 'Sandbox (pruebas)' },
+          { value: 'production', label: 'Producción (cobros reales)' },
+        ],
       },
-      {
-        key: 'WOMPI_INTEGRITY_SECRET',
-        label: 'Secreto de integridad',
-        secret: true,
-      },
-      { key: 'WOMPI_EVENTS_SECRET', label: 'Secreto de eventos', secret: true },
+      ...WOMPI_MODES.flatMap((mode): SettingField[] => [
+        {
+          key: wompiKey(mode, 'PUBLIC_KEY'),
+          label: 'Llave pública',
+          placeholder: `${WOMPI_PREFIX[mode].PUBLIC_KEY}…`,
+          environment: mode,
+        },
+        {
+          key: wompiKey(mode, 'PRIVATE_KEY'),
+          label: 'Llave privada',
+          placeholder: `${WOMPI_PREFIX[mode].PRIVATE_KEY}…`,
+          help: 'Consulta la transacción al volver del pago, por si el evento no llega.',
+          secret: true,
+          environment: mode,
+        },
+        {
+          key: wompiKey(mode, 'EVENTS_SECRET'),
+          label: 'Secreto de eventos',
+          placeholder: `${WOMPI_PREFIX[mode].EVENTS_SECRET}…`,
+          help: 'Comprueba que los avisos a la URL de eventos vienen de Wompi.',
+          secret: true,
+          environment: mode,
+        },
+        {
+          key: wompiKey(mode, 'INTEGRITY_SECRET'),
+          label: 'Secreto de integridad',
+          placeholder: `${WOMPI_PREFIX[mode].INTEGRITY_SECRET}…`,
+          help: 'Firma cada pago para que nadie cambie el monto.',
+          secret: true,
+          environment: mode,
+        },
+      ]),
     ],
   },
   {

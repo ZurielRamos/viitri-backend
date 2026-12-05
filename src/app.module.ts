@@ -8,6 +8,7 @@ import { createAiOptions } from './ai/ai.config.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
+import { PlanSettingsModule } from './plan-settings/plan-settings.module.js';
 import { SettingsModule } from './settings/settings.module.js';
 import { validateEnv } from './config/env.validation.js';
 import { databaseOptions } from './database/database.options.js';
@@ -51,6 +52,7 @@ import { UsersModule } from './users/users.module.js';
     InvitationsModule,
     AdminModule,
     SettingsModule,
+    PlanSettingsModule,
     CustomersModule,
     CatalogModule,
     MenuModule,

@@ -7,7 +7,9 @@ import { BusinessRole } from '../businesses/business-role.enum.js';
 import { BusinessMember } from '../businesses/entities/business-member.entity.js';
 import { Business } from '../businesses/entities/business.entity.js';
 import {
+  effectivePlan,
   monthlyCharge,
+  planDefinition,
   planStatus,
   type Plan,
 } from '../businesses/plans/plans.js';
@@ -20,7 +22,7 @@ import type { ListBusinessesQueryDto } from './dto/list-businesses.dto.js';
 import type { ListUsersQueryDto } from './dto/list-users.dto.js';
 import {
   expiresWithinSql,
-  PLAN_PRICE_SQL,
+  planPriceSql,
   PLAN_STATUS_SQL,
   type PlanStatusFilter,
 } from './plan-status-sql.js';
@@ -78,7 +80,7 @@ export class AdminService {
         count(*) FILTER (WHERE ${PLAN_STATUS_SQL.grace}) AS grace,
         count(*) FILTER (WHERE ${PLAN_STATUS_SQL.expired}) AS expired,
         count(*) FILTER (WHERE ${expiresWithinSql(7)}) AS expiring7,
-        COALESCE(sum(${PLAN_PRICE_SQL}) FILTER (WHERE ${PLAN_STATUS_SQL.paid}), 0) AS mrr
+        COALESCE(sum(${planPriceSql()}) FILTER (WHERE ${PLAN_STATUS_SQL.paid}), 0) AS mrr
       FROM businesses b`);
 
     const [orders] = await this.dataSource.query<Record<string, string>[]>(`
@@ -302,6 +304,11 @@ export class AdminService {
        WHERE business_id = $1 AND status NOT IN ('rejected', 'cancelled')`,
       [id],
     );
+    const [{ n: products }] = await this.dataSource.query<{ n: string }[]>(
+      `SELECT count(*) AS n FROM catalog_items WHERE business_id = $1 AND deleted_at IS NULL`,
+      [id],
+    );
+    const limits = planDefinition(effectivePlan(business));
     const profile = business.profile;
     return {
       ...row,
@@ -327,6 +334,11 @@ export class AdminService {
         },
       })),
       teamProfiles,
+      catalog: {
+        products: num(products),
+        maxProducts: limits.maxProducts,
+        maxImagesPerItem: limits.maxImagesPerItem,
+      },
       orders: {
         total: num(orders.total),
         last30: num(orders.last30),

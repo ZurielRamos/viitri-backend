@@ -70,6 +70,7 @@ describe('Wompi: firmas', () => {
       checkoutUrl(
         {
           publicKey: 'pub_test_x',
+          privateKey: 'prv_test_x',
           integritySecret: 'test_integrity_y',
           eventsSecret: 'z',
           environment: 'test',
